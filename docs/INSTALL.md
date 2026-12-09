@@ -1,6 +1,27 @@
 # 新手安装：给 AI 准备一份新的 ST
 
 
+## 一键更新（1.0.3 及以后版本）
+
+先关闭正在运行的 ST 窗口（按 `Ctrl+C` 停止），然后：
+
+- **Windows**：直接双击源码目录里的 `一键更新ST.bat`（或在终端运行 `python -B scripts/update_stiller.py`）。
+- **Linux / macOS**：在源码目录运行 `./update_stiller.sh`（或 `python3 -B scripts/update_stiller.py`）。
+
+无需安装 Git。更新前会自动备份当前数据库和旧代码；如遇网络受限，可附加 `--proxy http://127.0.0.1:端口` 或 `--mirror 加速前缀`；如只需查看是否有新版本，可加 `--check`；若私有目录不在默认的 `~/StillerBrain-private`，可加 `--directory 你的私有目录路径`。更新过程中若出现异常会自动恢复原版本。
+
+## 从 1.0.2 及更早版本保留数据升级到 1.0.5
+
+1.0.2 及更早版本的源码尚未包含一键更新工具，需按下方保留数据步骤最后手动替换一次源码（升级到 1.0.3 及以后版本即可使用一键更新）。1.0.5 与 1.0.2 / 1.0.3 / 1.0.4 使用相同的数据库结构、私有配置与核心依赖。
+
+## 从 1.0.1 保留数据升级到 1.0.2
+
+沿用下面的保留数据步骤。1.0.2 与 1.0.1 使用相同的数据库结构、私有配置与核心依赖；升级优化自我定义思考段默认无损 SYSTEM 投递并新增分阶段流式读超时（默认等响应头 120 秒、流内 420 秒），原身份、记忆与路由保持不变。
+
+## 从 1.0.0 保留数据升级到 1.0.1
+
+沿用下面的保留数据步骤。1.0.1 与 1.0.0 使用相同的数据库结构、私有配置与核心依赖；升级仅补充流式等待保活，原身份、记忆与路由保持不变。
+
 ## 从 0.2.12 保留数据升级到 1.0.0
 
 沿用下面的保留数据步骤。1.0.0 与 0.2.12 使用相同的数据库结构和核心依赖；原身份、记忆与配置继续使用。新版源码采用 AGPL-3.0-only，Go 和原生思考路由按需要配置。
@@ -70,14 +91,16 @@ OpenCode Go 或本地代理可按 [网关路由配置](../rikkahub_gateway/READM
 
 ## 3. 下载并打开源码
 
-打开 [1.0.0 正式发布页](https://github.com/AZHi-xinxin/StillerBrain/releases/tag/v1.0.0)，下载附件 `StillerBrain-1.0.0-source.zip` 后解压。进入能同时看到 `README.md` 和 `scripts` 文件夹的那一层。该正式包带有匹配源码的完整性清单。
+打开 [1.0.5 正式发布页](https://github.com/AZHi-xinxin/StillerBrain/releases/tag/v1.0.5)，下载页面附件 `StillerBrain-1.0.5-source.zip` 后解压。进入能同时看到 `README.md` 和 `scripts` 文件夹的那一层。该正式包带有匹配源码的完整性清单。
+
+> **不要点击 GitHub 仓库主页绿色 `Code` 按钮里的 `Download ZIP`**。GitHub 自动打包的分支压缩包不包含正式发布包一致的换行与校验匹配，可能导致源码完整性校验或一键更新失败；请始终从 Releases 发布页下载 `StillerBrain-1.0.5-source.zip` 附件，或使用下方 `git clone`。
 
 Windows 可以在文件夹空白处右键，选择“在终端中打开”，使用 PowerShell；Linux 在终端中切换到这个文件夹。
 
 熟悉 Git 的使用者也可以这样下载：
 
 ```sh
-git clone --depth 1 --branch v1.0.0 https://github.com/AZHi-xinxin/StillerBrain.git
+git clone --depth 1 --branch v1.0.5 https://github.com/AZHi-xinxin/StillerBrain.git
 cd StillerBrain
 ```
 

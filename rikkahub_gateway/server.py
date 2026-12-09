@@ -43,6 +43,7 @@ from .atlas import AtlasGateway, handle_atlas_request
 from .routes import GatewayRoute, MAX_EXTRA_ROUTES, routes_from_env, validate_route
 from .reasoning_control import apply_upstream_reasoning_control
 from .responses_adapter import ResponsesAdapter, ResponsesTurnState
+from runtime.version import current_version as _stiller_version
 from .google_stream import GoogleStreamResponse, is_google_chat_route, google_chat_payload
 from .context_wire_evidence import observe_stable_context
 from .native_self_thought import selected_native, valid_native, layout_contract
@@ -99,6 +100,9 @@ MAX_TOOL_TAIL_BYTES = 32 * 1024 * 1024
 # transfer limit is distinct from the bounded event/quarantine/tool-tail memory
 # buffers below; a long, progressively delivered answer is not a 2 MiB object.
 DEFAULT_MAX_STREAM_BYTES = 64 * 1024 * 1024
+DEFAULT_STREAM_KEEPALIVE_SECONDS = 15.0
+DEFAULT_STREAM_READ_TIMEOUT_SECONDS = 420.0
+_STREAM_KEEPALIVE_COMMENT = b": st-gateway keep-alive\n\n"
 DIRECT_GRANT_ROUTE = "/v1/human/direct-grants"
 MAX_DIRECT_GRANT_BODY_BYTES = 64 * 1024
 PROTECTED_TOOL_RESULT_KEYS = frozenset({"wake_capability", "challenge_response"})
@@ -975,6 +979,7 @@ class GatewayConfig:
     # Upstream owns model content limits. Optional operator caps remain available.
     upstream_limits_only: bool = True
     timeout_seconds: float = 120.0
+    stream_read_timeout_seconds: float = DEFAULT_STREAM_READ_TIMEOUT_SECONDS
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
     max_stream_bytes: int = DEFAULT_MAX_STREAM_BYTES
     max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES
@@ -995,6 +1000,7 @@ class GatewayConfig:
     management_state_dir: str = field(default="", repr=False)
     management_forbidden_tokens: tuple[str, ...] = field(default=(), repr=False)
     max_tool_tail_bytes: int = DEFAULT_MAX_TOOL_TAIL_BYTES
+    stream_keepalive_seconds: float = DEFAULT_STREAM_KEEPALIVE_SECONDS
 
     def __post_init__(self) -> None:
         if (not isinstance(self.claude_cache_routes, tuple)
@@ -1020,6 +1026,14 @@ class GatewayConfig:
                 or not math.isfinite(self.tool_result_wait_seconds)
                 or not 0 < self.tool_result_wait_seconds <= threading.TIMEOUT_MAX):
             raise ValueError("tool result wait must be finite, positive and within the platform timer limit")
+        if (type(self.stream_keepalive_seconds) not in {int, float}
+                or not math.isfinite(self.stream_keepalive_seconds)
+                or not 0 <= self.stream_keepalive_seconds <= 300):
+            raise ValueError("stream_keepalive_seconds must be finite and between 0 and 300 seconds")
+        if (type(self.stream_read_timeout_seconds) not in {int, float}
+                or not math.isfinite(self.stream_read_timeout_seconds)
+                or not 0 <= self.stream_read_timeout_seconds <= 3600):
+            raise ValueError("stream_read_timeout_seconds must be finite and between 0 and 3600 seconds")
         if len(self.gateway_token) < 32 or len(self.host_token) < 32:
             raise ValueError("gateway and host tokens must contain at least 32 characters")
         if self.human_token and len(self.human_token) < 32:
@@ -1115,6 +1129,12 @@ class GatewayConfig:
             timeout_seconds=float(
                 os.environ.get("STBRAIN_GATEWAY_TIMEOUT_SECONDS", "120")
             ),
+            stream_read_timeout_seconds=float(
+                os.environ.get(
+                    "STBRAIN_GATEWAY_STREAM_READ_TIMEOUT_SECONDS",
+                    str(DEFAULT_STREAM_READ_TIMEOUT_SECONDS),
+                )
+            ),
             max_body_bytes=int(
                 os.environ.get(
                     "STBRAIN_GATEWAY_MAX_BODY_BYTES",
@@ -1143,6 +1163,7 @@ class GatewayConfig:
             require_execution_binding=os.environ.get("STBRAIN_REQUIRE_EXECUTION_BINDING", "0") == "1",
             execution_epoch=os.environ.get("STBRAIN_EXECUTION_EPOCH", ""),
             tool_result_wait_seconds=float(os.environ.get("STBRAIN_GATEWAY_TOOL_RESULT_WAIT_SECONDS", "300")),
+            stream_keepalive_seconds=float(os.environ.get("STBRAIN_GATEWAY_STREAM_KEEPALIVE_SECONDS", str(DEFAULT_STREAM_KEEPALIVE_SECONDS))),
             context_layout=os.environ.get("STBRAIN_GATEWAY_CONTEXT_LAYOUT", "legacy"),
             claude_cache_routes=_claude_cache_routes_from_env(),
             native_self_thought=os.environ.get("STBRAIN_GATEWAY_NATIVE_SELF_THOUGHT", "auto"),
@@ -3248,7 +3269,7 @@ class GatewayApplication:
             "thread": session.thread_id,
             "segmented": bundle is not None,
             "stable": _digest(native["stable_messages"] if native else bundle["stable_message"] if bundle else session.message),
-            "dynamic": _digest({"messages": native["dynamic_messages"], "samples": native["source"].get("dynamic_entries", [])} if native else bundle["dynamic_message"] if bundle else None),
+            "dynamic": _digest(native["dynamic_messages"] if native else bundle["dynamic_message"] if bundle else None),
             # Preserve actual wire order, unlike semantic authorization catalog.
             "tools": _digest({key: payload[key] for key in ("tools", "functions") if key in payload}),
             "count": len(messages), "history": digests.history if digests is not None else _digest(messages),
@@ -4061,7 +4082,8 @@ class GatewayApplication:
             except Exception:
                 pass  # Observability cannot interrupt or change model requests.
         if route.proxy_url:
-            with httpx.Client(proxy=route.proxy_url, timeout=timeout or self.config.timeout_seconds,
+            with httpx.Client(proxy=route.proxy_url,
+                              timeout=timeout if timeout is not None else self.config.timeout_seconds,
                               trust_env=False, follow_redirects=False) as proxy_client:
                 with proxy_client.stream("POST", route.completion_url,
                         headers=self.upstream_headers(route, session=session),
@@ -4071,7 +4093,7 @@ class GatewayApplication:
         if route.managed:
             try:
                 with managed_stream(route, content=content,
-                                    timeout=timeout or self.config.timeout_seconds,
+                                    timeout=timeout if timeout is not None else self.config.timeout_seconds,
                                     request_headers=self.upstream_headers(route, session=session)) as response:
                     yield wrap(response)
             except ManagementError:
@@ -4935,6 +4957,30 @@ class _StreamExchange:
                               if key in {"prompt_tokens", "completion_tokens", "total_tokens", "prompt_cache_hit_tokens", "prompt_cache_miss_tokens"}
                               and type(value) is int and 0 <= value <= 10_000_000}
 
+def _set_stream_body_read_timeout(response: Any, read_timeout: float | None) -> None:
+    """Switch per-read timeout after response headers arrive (stage 2 body reads).
+
+    httpx 0.28 / httpcore 1.0.9 share request.extensions["timeout"] by reference
+    with HTTP11ConnectionByteStream, which reads timeout["read"] when body
+    iteration begins. Keeping stage 1 on timeout_seconds prevents pre-header
+    hangs from occupying the window while stage 2 allows long mid-stream silences.
+    """
+    raw = response
+    seen: set[int] = set()
+    while hasattr(raw, "upstream") and id(raw) not in seen:
+        seen.add(id(raw))
+        raw = raw.upstream
+    request = getattr(raw, "_request", None)
+    if request is None:
+        return
+    extensions = getattr(request, "extensions", None)
+    if not isinstance(extensions, dict):
+        return
+    timeouts = extensions.get("timeout")
+    if isinstance(timeouts, dict):
+        timeouts["read"] = read_timeout
+
+
 @contextmanager
 def _deadline_stream(app: GatewayApplication, exchange: _StreamExchange):
     """Bound the request budget; after headers, also close a stalled read.
@@ -4946,10 +4992,20 @@ def _deadline_stream(app: GatewayApplication, exchange: _StreamExchange):
     if app.config.upstream_limits_only:
         if exchange.route is None:
             raise GatewayError(409, "tool_continuation_route_missing")
+        read_limit = app.config.stream_read_timeout_seconds
+        body_read_timeout = None if read_limit == 0 else float(read_limit)
+        header_timeout = httpx.Timeout(
+            connect=min(app.config.timeout_seconds, 30.0),
+            write=app.config.timeout_seconds,
+            pool=min(app.config.timeout_seconds, 30.0),
+            read=app.config.timeout_seconds,
+        )
         with app.upstream_stream(exchange.route, content=exchange.encoded,
-                timeout=app.config.timeout_seconds,
+                timeout=header_timeout,
                 responses_state=exchange.responses_state, context_observer=exchange.context_observer,
                 session=exchange.session) as response:
+            if 200 <= getattr(response, "status_code", 200) < 300:
+                _set_stream_body_read_timeout(response, body_read_timeout)
             if exchange.disconnect_watch is not None:
                 exchange.disconnect_watch.attach_response(response)
             try:
@@ -5324,7 +5380,8 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             return
         if route == "/health":
             self._json(200, {"ok": True, "service": "stillerbrain-gateway",
-                             "display_name": "StillerBrain 网关"})
+                             "display_name": "StillerBrain 网关",
+                             "version": _stiller_version()})
             return
         headers = _normalize_headers(dict(self.headers.items()))
         if not self.app.authorized(headers):
@@ -5721,6 +5778,11 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         delivered = False
         headers_sent = exchange.headers_sent
         heartbeat_allowed = True
+        last_client_write_at = time.monotonic()
+        keepalive_interval = float(self.app.config.stream_keepalive_seconds)
+        keepalive_stop = threading.Event()
+        keepalive_failed = threading.Event()
+        keepalive_worker: threading.Thread | None = None
         bindings: dict[str, ToolExecutionBinding] = {}
         performance = getattr(self, "_request_performance", None)
         final_body = FinalBodyCollector()
@@ -5747,10 +5809,12 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 performance.http_status = 200
 
         def write_sse(raw: bytes) -> None:
+            nonlocal last_client_write_at
             with self._client_write_boundary(prepared):
                 send_sse_headers()
                 self.wfile.write(raw)
                 self.wfile.flush()
+            last_client_write_at = time.monotonic()
             if performance is not None:
                 performance.note_client_bytes(len(raw))
 
@@ -5759,10 +5823,47 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                 if heartbeat_allowed:
                     write_sse(b": st-gateway connection check\n\n")
 
+        def write_keepalive() -> None:
+            with self.app._lock:
+                if heartbeat_allowed and not keepalive_stop.is_set():
+                    write_sse(_STREAM_KEEPALIVE_COMMENT)
+
+        def run_wait_keepalive() -> None:
+            # Emit a fixed safe local SSE comment while waiting after upstream
+            # 200 headers so clients do not time out waiting for first business
+            # data during upstream keepalive comments or protected/tool buffering.
+            while not keepalive_stop.is_set():
+                with self.app._lock:
+                    elapsed = time.monotonic() - last_client_write_at
+                remaining_wait = keepalive_interval - elapsed
+                if remaining_wait > 0:
+                    if keepalive_stop.wait(remaining_wait):
+                        return
+                    continue
+                try:
+                    write_keepalive()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                    keepalive_failed.set()
+                    keepalive_stop.set()
+                    if exchange.disconnect_watch is not None:
+                        exchange.disconnect_watch._cancel_transport()
+                    return
+                except GatewayError:
+                    keepalive_stop.set()
+                    return
+
+        def stop_wait_keepalive() -> None:
+            # Stop only the periodic wait keepalive before final commit; keep
+            # disconnect_watch.heartbeat active until commit completes so an
+            # in-commit peer close still fails on write probe.
+            with self.app._lock:
+                keepalive_stop.set()
+
         def disable_heartbeat() -> None:
             nonlocal heartbeat_allowed
             with self.app._lock:
                 heartbeat_allowed = False
+                keepalive_stop.set()
                 if exchange.disconnect_watch is not None:
                     exchange.disconnect_watch.heartbeat = None
 
@@ -5859,14 +5960,25 @@ class _GatewayHandler(BaseHTTPRequestHandler):
 
                 if not 200 <= response.status_code < 300:
                     final_body.invalidate()
-                elif exchange.disconnect_watch is not None:
-                    exchange.disconnect_watch.heartbeat = write_heartbeat
+                else:
+                    if exchange.disconnect_watch is not None:
+                        exchange.disconnect_watch.heartbeat = write_heartbeat
+                    if keepalive_interval > 0:
+                        last_client_write_at = time.monotonic()
+                        keepalive_worker = threading.Thread(
+                            target=run_wait_keepalive,
+                            name="st-stream-keepalive",
+                            daemon=True,
+                        )
+                        keepalive_worker.start()
 
                 semantic_completion: _StreamCompletionState | None = None
 
                 def upstream_chunks():
                     for chunk in response.iter_bytes():
-                        if exchange.disconnect_watch is not None and exchange.disconnect_watch.disconnected.is_set():
+                        if keepalive_failed.is_set() or (
+                            exchange.disconnect_watch is not None and exchange.disconnect_watch.disconnected.is_set()
+                        ):
                             raise ConnectionAbortedError("client_disconnected")
                         if time.monotonic() >= exchange.deadline:
                             raise GatewayError(502, "upstream_unavailable")
@@ -5907,7 +6019,9 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                     # classification even just before the monotonic deadline.
                     if deadline_expired.is_set() or time.monotonic() >= exchange.deadline:
                         raise GatewayError(502, "upstream_unavailable")
-                    if exchange.disconnect_watch is not None and exchange.disconnect_watch.disconnected.is_set():
+                    if keepalive_failed.is_set() or (
+                        exchange.disconnect_watch is not None and exchange.disconnect_watch.disconnected.is_set()
+                    ):
                         raise ConnectionAbortedError("client_disconnected")
                     if performance is not None:
                         performance.stream_end = "eof"
@@ -6011,6 +6125,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                     def send_buffered():
                         for event in client_events:
                             write_completion_event(event)
+                    stop_wait_keepalive()
                     self._commit_final_delivery(prepared, final_body, send_buffered, keep,
                                                 scanner.tool_call_ids, bindings)
                     delivered = True
@@ -6154,6 +6269,7 @@ class _GatewayHandler(BaseHTTPRequestHandler):
                         write_completion_event(_parse_sse_event(raw_event))
                     if not headers_sent:
                         send_sse_headers()
+                stop_wait_keepalive()
                 self._commit_final_delivery(prepared, final_body, send_tail, keep,
                                             scanner.tool_call_ids, bindings)
                 delivered = True
@@ -6170,7 +6286,9 @@ class _GatewayHandler(BaseHTTPRequestHandler):
         except (httpx.RequestError, httpx.StreamError) as exc:
             transport_failed = True
             disable_heartbeat()
-            if exchange.disconnect_watch is not None and exchange.disconnect_watch.disconnected.is_set():
+            if keepalive_failed.is_set() or (
+                exchange.disconnect_watch is not None and exchange.disconnect_watch.disconnected.is_set()
+            ):
                 transport_failed = True
                 if performance is not None:
                     performance.stage = "client_write"
@@ -6200,6 +6318,8 @@ class _GatewayHandler(BaseHTTPRequestHandler):
             )
         finally:
             disable_heartbeat()
+            if keepalive_worker is not None:
+                keepalive_worker.join(timeout=1.0)
             if not delivered and not (transport_failed and self.app.park_continuation_retry(prepared)):
                 self.app.finish_turn(prepared, keep_for_tools=False)
 

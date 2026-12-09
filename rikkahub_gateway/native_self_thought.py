@@ -8,11 +8,18 @@ from .tool_execution import without_host_only_image_transport
 def supported(route, payload):
     if route is None or route.api_mode != "chat_completions":
         return False
+    # DeepSeek official API preserves and concatenates historical assistant
+    # reasoning_content into context when requests carry tools (dropping it only
+    # when tools are absent). Therefore "auto" enables native pre-user samples
+    # on official api.deepseek.com + tools + thinking, while other routes and
+    # non-tool requests fall back to lossless SYSTEM explicit pair projection.
     mode = route.native_self_thought
     if mode not in ("auto", "on"):
         return False
     try:
         url = urlsplit(route.upstream_base_url)
+        if not url.scheme or not url.hostname:
+            return False
         official = (url.scheme == "https" and url.hostname == "api.deepseek.com" and url.port in (None, 443)
                     and not url.username and not url.password and url.path.rstrip("/") in ("", "/v1"))
     except ValueError:
@@ -56,8 +63,8 @@ def valid_native(value):
                     return False
             else:
                 return False
-    sources = [value["source"]["segments"], *[entry["segments"] for entry in value["source"].get("dynamic_entries", [])]]
-    expected = [message for segments in sources for message in history_messages({"segments": segments}) if message["role"] == "assistant"]
+    expected = [message for message in history_messages({"segments": value["source"]["segments"]})
+                if message["role"] == "assistant"]
     actual = [message for message in value["stable_messages"] if message["role"] == "assistant"]
     return actual == expected
 

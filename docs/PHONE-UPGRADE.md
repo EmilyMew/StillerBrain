@@ -1,5 +1,13 @@
 # 手机本地 ST：保留数据升级与回退
 
+> **一键更新（1.0.3 及以后版本）**：先在原 ST 终端按 `Ctrl+C` 停止服务，再在 Termux 外层的当前源码目录运行：
+>
+> ```sh
+> python -B scripts/install_phone.py update --execute
+> ```
+>
+> 会自动从 GitHub 下载最新正式版源码到独立新目录，并直接衔接下方的 `upgrade` 安全备份升级流程（支持 `--mirror 加速前缀` 与标准代理环境变量），无需手动 `git clone` 或填写 `--from-source`。从 `1.0.2` 及更早版本升到 `1.0.3` 需按下方手动步骤完成最后一次升级。
+
 适用：用 `install_phone.py` 建立的 Termux → 专用 Ubuntu 24.04 ARM64 实例，仍保留完整旧源码、`phone-owner.json` 和原专用目录。其他手动部署、改过安装归属、丢失旧源码的实例，不套用本流程。**不卸载 Termux、不清数据、不重建发行版、不重新生成密钥。**
 
 这是显式维护操作，会有停机时间，不在聊天中自动运行。脚本回归测试与真实 Termux 手机验收不同；本次新增升级/回退流程尚需真机验收，不宣称所有机型已通过。
@@ -8,11 +16,11 @@
 
 在原来运行 ST 的 Termux 终端按一次 `Ctrl+C`，等待正常退出。若手动启动过其他写同一数据库的进程，也要先停止；脚本不会替你杀别的进程。以下命令在 **Termux 外层** 执行，不是在 Ubuntu 里面。
 
-不要在旧源码目录直接 `git pull` 或切换版本。安装标记绑定旧源码内容；保留原目录是校验与回退的依据。以下命令固定正式标签 `v1.0.0`，使用可复现的完整发行包，而非随时更新的 `main`。另取一个尚不存在的新目录：
+不要在旧源码目录直接 `git pull` 或切换版本。安装标记绑定旧源码内容；保留原目录是校验与回退的依据。以下命令固定正式标签 `v1.0.5`，使用可复现的完整发行包，而非随时更新的 `main`。另取一个尚不存在的新目录：
 
 ```sh
 cd "$HOME"
-git clone --depth 1 --branch v1.0.0 https://github.com/AZHi-xinxin/StillerBrain.git StillerBrain-phone-update
+git clone --depth 1 --branch v1.0.5 https://github.com/AZHi-xinxin/StillerBrain.git StillerBrain-phone-update
 cd "$HOME/StillerBrain-phone-update"
 python -B scripts/install_phone.py upgrade --from-source "$HOME/StillerBrain-phone-source" --directory "$HOME/StillerBrain-phone"
 ```
@@ -46,7 +54,7 @@ python -B scripts/install_phone.py check --directory "$HOME/StillerBrain-phone" 
 python -B scripts/install_phone.py start --directory "$HOME/StillerBrain-phone" --execute
 ```
 
-第二条是前台服务，保持终端，`Ctrl+C` 停止。原网关 Key、MCP 令牌、端口、模型配置、星图授权数据和三库记忆均沿用，因此没有主动要求 Orbis 重新连接或重新授权。升级检查不等于真实上游模型响应测试，请再在 Orbis 发一条测试消息。
+第二条是前台服务，保持终端，`Ctrl+C` 停止。**手机刚重新执行 `start` 时，请等待终端出现服务就绪提示，或确认本机网关 `/health` 返回 `"ok": true` 后再切回 Orbis 发消息**，避免服务尚未完成启动就发送请求导致短暂连接失败。原网关 Key、MCP 令牌、端口、模型配置、星图授权数据和三库记忆均沿用，因此没有主动要求 Orbis 重新连接或重新授权。升级检查不等于真实上游模型响应测试，请再在 Orbis 发一条测试消息。
 
 从 `preview.7` 这类同格式手机安装升级，不要求先单独安装 `0.2.0`；仍必须通过脚本实际的归属、数据库和服务检查，不能手动改标记宣称兼容。Orbis 是否同时更新按客户端发布说明决定；它不是数据库升级步骤。
 

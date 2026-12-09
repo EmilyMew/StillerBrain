@@ -44,7 +44,8 @@ class LoopbackOnlyTransport(httpx.BaseTransport):
 
 
 class NativeSelfThoughtIndependentHttpTests(unittest.TestCase):
-    def environment(self, layout="tail-context-v2", *, official=True, enabled=True):
+    def environment(self, layout="tail-context-v2", *, official=True, enabled=True, native_mode="auto",
+                    model="deepseek-flash"):
         original_content = original_fixtures.model_content
 
         def content(label="v1"):
@@ -62,14 +63,15 @@ class NativeSelfThoughtIndependentHttpTests(unittest.TestCase):
             return value
 
         with patch.object(original_fixtures, "model_content", content):
-            env = fixture.Environment(self, layout, "deepseek-flash")
+            env = fixture.Environment(self, layout, model)
         self.addCleanup(env.close)
         if enabled:
             self.toggle(env, "enabled")
         if official:
             local_url = env.gateway.default_route.completion_url
             route = replace(env.gateway.default_route,
-                            upstream_base_url="https://api.deepseek.com/v1")
+                            upstream_base_url="https://api.deepseek.com/v1",
+                            native_self_thought=native_mode)
             env.gateway.default_route = route
             env.gateway.routes = MappingProxyType({route.public_model: route})
             env.gateway._immutable_routes = (route,)
@@ -290,15 +292,20 @@ class NativeSelfThoughtIndependentHttpTests(unittest.TestCase):
         env.execute(self.request(env))
         wire = env.upstream_bodies[-1]
         prefix = self.assert_native(wire)
-        prefix_text = json.dumps(prefix)
-        self.assertEqual(1, prefix_text.count("AUTO_SELECTED_THOUGHT"))
-        self.assertEqual(1, prefix_text.count("AUTO_SELECTED_DEFINITION"))
-        self.assertEqual(1, json.dumps(wire).count("AUTO_UNSELECTED_SUMMARY"))
-        self.assertNotIn("AUTO_UNSELECTED_THOUGHT", json.dumps(wire))
-        self.assertNotIn("AUTO_UNSELECTED_DEFINITION", json.dumps(wire))
+        prefix_text = json.dumps(prefix, ensure_ascii=False)
+        wire_text = json.dumps(wire, ensure_ascii=False)
+        # Dynamic recalled facets must remain in tail, never mutating the stable prefix.
+        self.assertNotIn("AUTO_SELECTED_THOUGHT", prefix_text)
+        self.assertNotIn("AUTO_SELECTED_DEFINITION", prefix_text)
+        self.assertEqual(1, wire_text.count("AUTO_SELECTED_THOUGHT"))
+        self.assertEqual(1, wire_text.count("AUTO_SELECTED_DEFINITION"))
+        self.assertEqual(1, wire_text.count("AUTO_UNSELECTED_SUMMARY"))
+        self.assertNotIn("AUTO_UNSELECTED_THOUGHT", wire_text)
+        self.assertNotIn("AUTO_UNSELECTED_DEFINITION", wire_text)
         self.assertFalse(any("FOREIGN_MEMORY_THOUGHT" in m.get("reasoning_content", "") for m in wire["messages"]))
         self.assertTrue(any("FOREIGN_MEMORY_THOUGHT" in m.get("content", "")
                             for m in prefix if m["role"] == "system"))
+        prefix_before_refresh = copy.deepcopy(prefix)
         content["facets"]["chosen_native"]["text"].update(
             thought="AUTO_SELECTED_THOUGHT_NEW", definition="AUTO_SELECTED_DEFINITION_NEW")
         pending = env.f.advance(env.wake(), "submit_candidate", {"content": content,
@@ -313,12 +320,104 @@ class NativeSelfThoughtIndependentHttpTests(unittest.TestCase):
         with patch.object(env.gateway, "_compare_cache_segments", side_effect=compare):
             self.request(env)
         wire = env.upstream_bodies[-1]
-        prefix_text = json.dumps(self.prefix(wire))
-        self.assertEqual(1, prefix_text.count("AUTO_SELECTED_THOUGHT_NEW"))
-        self.assertEqual(1, prefix_text.count("AUTO_SELECTED_DEFINITION_NEW"))
-        self.assertNotIn('"reasoning_content": "AUTO_SELECTED_THOUGHT"', prefix_text)
+        prefix_after_refresh = self.prefix(wire)
+        self.assertEqual(prefix_before_refresh, prefix_after_refresh)
+        wire_text = json.dumps(wire, ensure_ascii=False)
+        self.assertEqual(1, wire_text.count("AUTO_SELECTED_THOUGHT_NEW"))
+        self.assertEqual(1, wire_text.count("AUTO_SELECTED_DEFINITION_NEW"))
+        self.assertNotIn("AUTO_SELECTED_THOUGHT\"", wire_text)
         self.assertEqual(1, len(comparisons))
+        self.assertEqual(False, comparisons[0]["stable_context_changed"])
         self.assertEqual(True, comparisons[0]["dynamic_context_changed"])
+
+    def test_dynamic_facet_recall_across_turns_preserves_stable_prefix_cache(self):
+        for layout, model in (("tail-context-v2", "deepseek-flash"),
+                              ("tail-context-v2", "deepseek-v4-pro"),
+                              ("anchored-v1", "deepseek-flash")):
+            with self.subTest(layout=layout, model=model):
+                env = self.environment(layout, model=model)
+                content = json.loads(env.f.store.self_store.active_revision(env.f.model)["content_json"])
+                content["facet_recall"] = {"semantic_enabled": False, "budget_tokens": 0, "match_body": False}
+                content["facets"] = {
+                    "alpha_topic": {
+                        "text": {"$st_entry": "thought_definition/v1",
+                                 "thought": "ALPHA_THOUGHT", "definition": "ALPHA_DEFINITION"},
+                        "summary": "ALPHA_SUMMARY",
+                    },
+                    "beta_topic": {
+                        "text": {"$st_entry": "thought_definition/v1",
+                                 "thought": "BETA_THOUGHT", "definition": "BETA_DEFINITION"},
+                        "summary": "BETA_SUMMARY",
+                    },
+                }
+                wake = env.f.store.issue_wake(**env.identity, host_id="host:synthetic-cache-setup",
+                    thread_id="thread:synthetic-cache-setup", source_kind="human_message",
+                    source_event_id="synthetic-cache-setup-" + layout)
+                prepared = env.f.store.build_pre_generation_context(**env.identity,
+                    wake_id=wake["wake_id"], wake_capability=wake["wake_capability"],
+                    source_digest="synthetic-cache-setup", host_contract_digest="synthetic-v1")
+                self.assertEqual("context_prepared", prepared["decision"])
+                self.assertEqual("injected", env.f.store.confirm_context_injected(**env.identity,
+                    wake_id=wake["wake_id"], wake_capability=wake["wake_capability"],
+                    context_hash=prepared["context_hash"])["decision"])
+                pending = env.f.advance(wake, "submit_candidate", {"content": content,
+                    "reason": "synthetic dynamic facet cache test", SERVER_DERIVED_CANDIDATE_MARKER: True})
+                self.assertEqual("activate", env.f.confirm(wake, pending["candidate_id"])["decision"])
+
+                recorded_handle = env.control.handle
+                def automatic_handle(method, path, headers, body=b""):
+                    if path != "/v1/host/context/prepare":
+                        return recorded_handle(method, path, headers, body)
+                    result = ControlApplication.handle(env.control, method, path, headers, body)
+                    env.control.calls.append((path, json.loads(body), copy.deepcopy(result)))
+                    return result
+                env.control.handle = automatic_handle
+
+                comparisons = []
+                original_compare = env.gateway._compare_cache_segments
+                def compare(*args, **kwargs):
+                    result = original_compare(*args, **kwargs)
+                    comparisons.append(copy.deepcopy(result))
+                    return result
+
+                def latest_stable():
+                    prep = [resp for path, _, resp in env.control.calls if path == "/v1/host/context/prepare"][-1][1]
+                    return copy.deepcopy(prep["context_bundle"]["self_thought_history"]["stable_messages"])
+
+                env.next_tool = None
+                env.history = [{"role": "user", "content": "alpha_topic"}]
+                with patch.object(env.gateway, "_compare_cache_segments", side_effect=compare):
+                    self.request(env)
+                wire1 = env.upstream_bodies[-1]
+                stable1 = latest_stable()
+                self.assertEqual(stable1, wire1["messages"][:len(stable1)])
+                self.assert_native(wire1)
+                self.assertNotIn("ALPHA_THOUGHT", json.dumps(stable1, ensure_ascii=False))
+                self.assertEqual(1, json.dumps(wire1, ensure_ascii=False).count("ALPHA_THOUGHT"))
+                self.assertEqual(1, json.dumps(wire1, ensure_ascii=False).count("ALPHA_DEFINITION"))
+                self.assertNotIn("BETA_THOUGHT", json.dumps(wire1, ensure_ascii=False))
+
+                env.history.append({"role": "user", "content": "beta_topic"})
+                with patch.object(env.gateway, "_compare_cache_segments", side_effect=compare):
+                    self.request(env)
+                wire2 = env.upstream_bodies[-1]
+                stable2 = latest_stable()
+                self.assertEqual(stable2, wire2["messages"][:len(stable2)])
+                self.assert_native(wire2)
+                # Core KV prefix-cache invariants across different dynamic facet recalls:
+                self.assertEqual(stable1, stable2)
+                if layout != "anchored-v1":
+                    self.assertEqual(self.prefix(wire1), self.prefix(wire2))
+                self.assertEqual(
+                    sum(1 for m in stable1 if m["role"] == "system"),
+                    sum(1 for m in stable2 if m["role"] == "system"),
+                )
+                self.assertNotIn("BETA_THOUGHT", json.dumps(stable2, ensure_ascii=False))
+                self.assertEqual(1, json.dumps(wire2, ensure_ascii=False).count("BETA_THOUGHT"))
+                self.assertEqual(1, json.dumps(wire2, ensure_ascii=False).count("BETA_DEFINITION"))
+                self.assertEqual(False, comparisons[-1]["stable_context_changed"])
+                self.assertEqual(True, comparisons[-1]["dynamic_context_changed"])
+                self.assertEqual(True, comparisons[-1]["prior_input_prefix_preserved"])
 
     def test_same_wake_removing_last_pair_preserves_definition_and_authorization(self):
         for layout in ("legacy", "anchored-v1", "tail-context-v2"):
@@ -348,24 +447,43 @@ class NativeSelfThoughtIndependentHttpTests(unittest.TestCase):
                 self.assertNotEqual(authorization_hash, session.context_hash)
 
     def test_unsupported_or_disabled_paths_keep_complete_old_system_projection(self):
-        cases = [(False, True, {}, True), (True, False, {}, False),
-                 (True, True, {"tools": []}, True),
-                 (True, True, {"tool_choice": "none"}, True),
-                 (True, True, {"thinking": {"type": "disabled"}}, True),
-                 (True, True, {"reasoning_effort": "none"}, True)]
-        for official, enabled, override, thought_visible in cases:
-            with self.subTest(official=official, enabled=enabled, override=override):
-                env = self.environment(official=official, enabled=enabled)
+        cases = [(False, True, "auto", {}, True), (True, False, "auto", {}, False),
+                 (True, True, "off", {}, True),
+                 (True, True, "auto", {"tools": []}, True),
+                 (True, True, "auto", {"tool_choice": "none"}, True),
+                 (True, True, "auto", {"thinking": {"type": "disabled"}}, True),
+                 (True, True, "auto", {"reasoning_effort": "none"}, True),
+                 (True, True, "on", {"tools": []}, True)]
+        for official, enabled, native_mode, override, thought_visible in cases:
+            with self.subTest(official=official, enabled=enabled, native_mode=native_mode, override=override):
+                env = self.environment(official=official, enabled=enabled, native_mode=native_mode)
                 env.next_tool = None
                 self.request(env, **override)
                 wire = env.upstream_bodies[-1]
                 prefix = self.prefix(wire)
                 self.assertFalse(any(m.get("role") == "assistant" for m in prefix))
-                encoded = json.dumps(prefix)
+                encoded = json.dumps(prefix, ensure_ascii=False)
                 self.assertEqual(thought_visible, "NATIVE_THOUGHT_BEFORE" in encoded)
+                if thought_visible:
+                    self.assertIn("自我定义的思考", encoded)
+                    self.assertIn("对应定义", encoded)
                 self.assertEqual(1, encoded.count("NATIVE_DEFINITION_BEFORE"))
                 self.assertEqual(1, encoded.count("NATIVE_EXTRA_KEEP"))
                 self.assertEqual(env.history[0], next(m for m in wire["messages"] if m["role"] == "user"))
+
+    def test_official_deepseek_auto_matches_explicit_on_wire_output(self):
+        env_auto = self.environment(official=True, enabled=True, native_mode="auto")
+        env_on = self.environment(official=True, enabled=True, native_mode="on")
+        env_auto.next_tool = None
+        env_on.next_tool = None
+        self.request(env_auto)
+        self.request(env_on)
+        prefix_auto = self.assert_native(env_auto.upstream_bodies[-1])
+        prefix_on = self.assert_native(env_on.upstream_bodies[-1])
+        self.assertEqual(
+            [(m["role"], m.get("reasoning_content"), m.get("content")) for m in prefix_auto if m["role"] == "assistant"],
+            [(m["role"], m.get("reasoning_content"), m.get("content")) for m in prefix_on if m["role"] == "assistant"],
+        )
 
     def test_unauthenticated_request_never_prepares_samples_or_reaches_upstream(self):
         env = self.environment()
