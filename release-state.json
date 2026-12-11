@@ -1,6 +1,6 @@
 {
   "format": "stiller-public-release-state/1",
-  "version": "1.0.5",
+  "version": "1.0.7",
   "scope": "extended-general-deployment-readiness-not-product-release-channel",
   "product_release_channel": "stable",
   "source_frozen": true,
@@ -11,5 +11,5 @@
   "privacy_review_complete": false,
   "user_acceptance_complete": false,
   "publication_authorized": true,
-  "notes": "1.0.5 keeps dynamically recalled self_thought facets in the dynamic tail instead of mutating the static leading prefix, preserving upstream prompt prefix cache across turns while retaining native_self_thought=auto behavior under AGPL-3.0-only."
+  "notes": "Current-turn user audio on the official Google OpenAI-compatible route. MP3 and WAV accompany the user text; text represents prior turns and supplies ST memory input."
 }
